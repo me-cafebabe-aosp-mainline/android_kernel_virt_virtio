@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Software emulation of SSSE3, SSE4.1, SSE4.2, POPCNT, MOVBE, GFNI and
- * AVX-VNNI for user space, for CPUs which lack them.
+ * Software emulation of SSSE3, SSE4.1, SSE4.2, POPCNT, MOVBE, GFNI,
+ * AVX-VNNI, SHA-NI, ADX, VAES and VPCLMULQDQ for user space, for CPUs
+ * which lack them.
  *
  * The x86_64 Android ABI assumes SSSE3, SSE4.1, SSE4.2 and POPCNT. Older
  * CPUs (Core 2 Merom, AMD K8/K10, ...) raise #UD on those instructions. This
@@ -9,8 +10,10 @@
  * computes the result and updates the task's registers before resuming it.
  *
  * Binaries built for newer CPUs (e.g. -march=alderlake) additionally use
- * GFNI and AVX-VNNI instructions, which Haswell to Tiger Lake lack. Their
- * VEX encodings are emulated as well, on CPUs that implement AVX.
+ * GFNI, AVX-VNNI, VAES and VPCLMULQDQ, which Haswell lacks, and SHA-NI
+ * and ADX, which Haswell also lacks. The VEX encodings are emulated on
+ * CPUs that implement AVX. VAES and VPCLMULQDQ are reduced to one
+ * AES-NI or PCLMULQDQ per 128-bit lane, so the host must have those.
  *
  * Other VEX encoded and all EVEX encoded instructions are not handled. An
  * instruction is only emulated when the boot CPU really lacks the
@@ -543,6 +546,221 @@ static void emu_vnni(struct emu *e, union v256 *r, const union v256 *a,
 			r->sd[i] = sat_s32(r->sd[i] + sum);
 		else
 			r->d[i] += (u32)sum;
+	}
+}
+
+/*
+ * One 128-bit lane of VAES or VPCLMULQDQ, using the AES-NI / PCLMULQDQ
+ * instruction Haswell already has. XMM0/XMM1 are scratch: the kernel is
+ * built with -mno-sse, so the compiler never allocates them.
+ */
+static void aes_lane(u8 op, const union v128 *st, const union v128 *key,
+		     union v128 *dst)
+{
+	switch (op) {
+	case 0xdc:
+		asm volatile("movdqu %1, %%xmm0\n\t"
+			     "movdqu %2, %%xmm1\n\t"
+			     "aesenc %%xmm1, %%xmm0\n\t"
+			     "movdqu %%xmm0, %0"
+			     : "=m" (*dst) : "m" (*st), "m" (*key) : "memory");
+		break;
+	case 0xdd:
+		asm volatile("movdqu %1, %%xmm0\n\t"
+			     "movdqu %2, %%xmm1\n\t"
+			     "aesenclast %%xmm1, %%xmm0\n\t"
+			     "movdqu %%xmm0, %0"
+			     : "=m" (*dst) : "m" (*st), "m" (*key) : "memory");
+		break;
+	case 0xde:
+		asm volatile("movdqu %1, %%xmm0\n\t"
+			     "movdqu %2, %%xmm1\n\t"
+			     "aesdec %%xmm1, %%xmm0\n\t"
+			     "movdqu %%xmm0, %0"
+			     : "=m" (*dst) : "m" (*st), "m" (*key) : "memory");
+		break;
+	default:
+		asm volatile("movdqu %1, %%xmm0\n\t"
+			     "movdqu %2, %%xmm1\n\t"
+			     "aesdeclast %%xmm1, %%xmm0\n\t"
+			     "movdqu %%xmm0, %0"
+			     : "=m" (*dst) : "m" (*st), "m" (*key) : "memory");
+		break;
+	}
+}
+
+static void pclmul_lane(u8 imm, const union v128 *s1, const union v128 *s2,
+			union v128 *dst)
+{
+	switch (imm & 0x11) {
+	case 0x00:
+		asm volatile("movdqu %1, %%xmm0\n\t"
+			     "movdqu %2, %%xmm1\n\t"
+			     "pclmulqdq $0x00, %%xmm1, %%xmm0\n\t"
+			     "movdqu %%xmm0, %0"
+			     : "=m" (*dst) : "m" (*s1), "m" (*s2) : "memory");
+		break;
+	case 0x01:
+		asm volatile("movdqu %1, %%xmm0\n\t"
+			     "movdqu %2, %%xmm1\n\t"
+			     "pclmulqdq $0x01, %%xmm1, %%xmm0\n\t"
+			     "movdqu %%xmm0, %0"
+			     : "=m" (*dst) : "m" (*s1), "m" (*s2) : "memory");
+		break;
+	case 0x10:
+		asm volatile("movdqu %1, %%xmm0\n\t"
+			     "movdqu %2, %%xmm1\n\t"
+			     "pclmulqdq $0x10, %%xmm1, %%xmm0\n\t"
+			     "movdqu %%xmm0, %0"
+			     : "=m" (*dst) : "m" (*s1), "m" (*s2) : "memory");
+		break;
+	default:
+		asm volatile("movdqu %1, %%xmm0\n\t"
+			     "movdqu %2, %%xmm1\n\t"
+			     "pclmulqdq $0x11, %%xmm1, %%xmm0\n\t"
+			     "movdqu %%xmm0, %0"
+			     : "=m" (*dst) : "m" (*s1), "m" (*s2) : "memory");
+		break;
+	}
+}
+
+/* vaesenc/vaesenclast/vaesdec/vaesdeclast. @a is VEX.vvvv, @s is r/m. */
+static void emu_vaes(struct emu *e, union v256 *r, const union v256 *a,
+		     const union v256 *s)
+{
+	unsigned int i, n = e->vlen / 16;
+
+	for (i = 0; i < n; i++)
+		aes_lane(e->op, &a->x[i], &s->x[i], &r->x[i]);
+}
+
+/* vpclmulqdq. The immediate selects a quadword inside each 128-bit lane. */
+static void emu_vpclmul(struct emu *e, union v256 *r, const union v256 *a,
+			const union v256 *s)
+{
+	unsigned int i, n = e->vlen / 16;
+
+	for (i = 0; i < n; i++)
+		pclmul_lane(e->imm, &a->x[i], &s->x[i], &r->x[i]);
+}
+
+/* SHA-NI. Dword 0 is bits 31:0, matching the SDM and little-endian XMM layout. */
+
+static u32 sha1_f(u32 imm, u32 b, u32 c, u32 d)
+{
+	if (imm == 0)
+		return (b & c) ^ (~b & d);
+	if (imm == 2)
+		return (b & c) ^ (b & d) ^ (c & d);
+	return b ^ c ^ d;
+}
+
+static void emu_sha(struct emu *e, union v128 *r, const union v128 *a,
+		    const union v128 *s)
+{
+	static const u32 sha1_k[] = {
+		0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6
+	};
+
+	if (e->map == 0x3a) {			/* sha1rnds4 */
+		u32 imm = e->imm & 3, k = sha1_k[imm];
+		u32 A = a->d[3], B = a->d[2], C = a->d[1], D = a->d[0], E = 0;
+		unsigned int i;
+
+		for (i = 0; i < 4; i++) {
+			u32 t = sha1_f(imm, B, C, D) + rol32(A, 5) +
+				s->d[3 - i] + E + k;
+
+			E = D;
+			D = C;
+			C = rol32(B, 30);
+			B = A;
+			A = t;
+		}
+		r->d[3] = A;
+		r->d[2] = B;
+		r->d[1] = C;
+		r->d[0] = D;
+		return;
+	}
+
+	switch (e->op) {
+	case 0xc8:				/* sha1nexte */
+		r->d[3] = s->d[3] + rol32(a->d[3], 30);
+		r->d[2] = s->d[2];
+		r->d[1] = s->d[1];
+		r->d[0] = s->d[0];
+		break;
+	case 0xc9: {				/* sha1msg1 */
+		u32 b3 = s->d[3], b2 = s->d[2];
+
+		r->d[3] = a->d[3] ^ a->d[1];
+		r->d[2] = a->d[2] ^ a->d[0];
+		r->d[1] = a->d[1] ^ b3;
+		r->d[0] = a->d[0] ^ b2;
+		break;
+	}
+	case 0xca:				/* sha1msg2 */
+		r->d[3] = rol32(a->d[3] ^ s->d[2], 1);
+		r->d[2] = rol32(a->d[2] ^ s->d[1], 1);
+		r->d[1] = rol32(a->d[1] ^ s->d[0], 1);
+		r->d[0] = rol32(a->d[0] ^ r->d[3], 1);
+		break;
+	case 0xcb: {				/* sha256rnds2, message in XMM0 */
+		const union v128 *x0 = xmm(e, 0);
+		u32 wk0 = x0->d[0], wk1 = x0->d[1];
+		u32 A = s->d[3], B = s->d[2], C = a->d[3], D = a->d[2];
+		u32 E = s->d[1], F = s->d[0], G = a->d[1], H = a->d[0];
+		u32 t, AA, EE;
+
+#define CH(e, f, g)	(((e) & (f)) ^ (~(e) & (g)))
+#define MAJ(a, b, c)	(((a) & (b)) ^ ((a) & (c)) ^ ((b) & (c)))
+#define BS0(w)		(ror32((w), 2) ^ ror32((w), 13) ^ ror32((w), 22))
+#define BS1(w)		(ror32((w), 6) ^ ror32((w), 11) ^ ror32((w), 25))
+		t = CH(E, F, G) + BS1(E) + wk0 + H;
+		AA = t + MAJ(A, B, C) + BS0(A);
+		EE = t + D;
+		r->d[2] = AA;
+		r->d[0] = EE;
+		D = C;
+		C = B;
+		B = A;
+		A = AA;
+		H = G;
+		G = F;
+		F = E;
+		E = EE;
+		t = CH(E, F, G) + BS1(E) + wk1 + H;
+		AA = t + MAJ(A, B, C) + BS0(A);
+		EE = t + D;
+		r->d[3] = AA;
+		r->d[1] = EE;
+#undef CH
+#undef MAJ
+#undef BS0
+#undef BS1
+		break;
+	}
+	case 0xcc: {				/* sha256msg1 */
+		u32 b0 = s->d[0];
+
+#define SS0(w)		(ror32((w), 7) ^ ror32((w), 18) ^ ((w) >> 3))
+		r->d[0] = a->d[0] + SS0(a->d[1]);
+		r->d[1] = a->d[1] + SS0(a->d[2]);
+		r->d[2] = a->d[2] + SS0(a->d[3]);
+		r->d[3] = a->d[3] + SS0(b0);
+#undef SS0
+		break;
+	}
+	default: {				/* sha256msg2 */
+#define SS1(w)		(ror32((w), 17) ^ ror32((w), 19) ^ ((w) >> 10))
+		r->d[0] = a->d[0] + SS1(s->d[2]);
+		r->d[1] = a->d[1] + SS1(s->d[3]);
+		r->d[2] = a->d[2] + SS1(r->d[0]);
+		r->d[3] = a->d[3] + SS1(r->d[1]);
+#undef SS1
+		break;
+	}
 	}
 }
 
@@ -1083,6 +1301,20 @@ static bool classify(struct emu *e)
 			}
 			return true;
 		}
+		/*
+		 * ADCX/ADOX. 66 and F3 are mandatory prefixes, not operand
+		 * size, so the operand is 32-bit unless REX.W (the decoder
+		 * has already flipped opnd_bytes for the 66).
+		 */
+		if (op == 0xf6 && (e->pfx == PFX_66 || e->pfx == PFX_F3)) {
+			*d = (struct op_desc){ X86_FEATURE_ADX, e->rexw ? 8 : 4,
+					       OPF_GPR | OPF_NOFPU };
+			return true;
+		}
+		if (op >= 0xc8 && op <= 0xcd && e->pfx == PFX_NONE) {
+			*d = (struct op_desc){ X86_FEATURE_SHA_NI, 16, OPF_ALIGN };
+			return true;
+		}
 		if (e->pfx != PFX_66)
 			return false;
 
@@ -1123,6 +1355,10 @@ static bool classify(struct emu *e)
 			} else {
 				return false;
 			}
+			return true;
+		}
+		if (op == 0xcc && e->pfx == PFX_NONE) {	/* sha1rnds4 */
+			*d = (struct op_desc){ X86_FEATURE_SHA_NI, 16, OPF_ALIGN };
 			return true;
 		}
 		if (e->pfx != PFX_66)
@@ -1169,7 +1405,36 @@ static bool classify(struct emu *e)
 	return false;
 }
 
-/* popcnt, crc32, movbe */
+/* ADCX updates only CF. ADOX updates only OF. Other flags stay as they are. */
+static void emu_adx(struct emu *e)
+{
+	unsigned int size = e->desc.memsz;
+	unsigned long *reg = gpr(e, e->reg);
+	unsigned long flags = e->regs->flags;
+	bool adcx = e->pfx == PFX_66;
+	u64 dst = *reg & size_mask(size);
+	u64 src = rm_read(e, size);
+	u64 cin, sum, cout;
+
+	cin = (flags & (adcx ? X86_EFLAGS_CF : X86_EFLAGS_OF)) ? 1 : 0;
+	if (size == 4) {
+		sum = (u64)(u32)dst + (u32)src + cin;
+		cout = sum >> 32;
+	} else {
+		sum = dst + src;
+		cout = sum < dst;
+		sum += cin;
+		cout |= sum < cin;
+	}
+	gpr_write(reg, sum, size);
+	if (adcx)
+		flags = (flags & ~X86_EFLAGS_CF) | (cout ? X86_EFLAGS_CF : 0);
+	else
+		flags = (flags & ~X86_EFLAGS_OF) | (cout ? X86_EFLAGS_OF : 0);
+	e->regs->flags = flags;
+}
+
+/* popcnt, crc32, movbe, adcx, adox */
 static void emu_gpr(struct emu *e)
 {
 	unsigned int size = e->insn->opnd_bytes;
@@ -1180,6 +1445,8 @@ static void emu_gpr(struct emu *e)
 
 		gpr_write(reg, hweight64(v), size);
 		set_arith_flags(e->regs, v ? 0 : X86_EFLAGS_ZF);
+	} else if (e->op == 0xf6) {			/* adcx / adox */
+		emu_adx(e);
 	} else if (e->pfx == PFX_F2) {			/* crc32 */
 		u64 v = rm_read(e, e->desc.memsz);
 		u32 crc = *reg;
@@ -1227,6 +1494,9 @@ static int emu_vector(struct emu *e)
 		emu_gfni(e, &r2, &a2, &s2);
 		r = r2.x[0];
 		write = true;
+	} else if (e->desc.feature == X86_FEATURE_SHA_NI) {
+		emu_sha(e, &r, &a, &s);
+		write = true;
 	} else if (e->map == 0x38 && e->desc.feature == X86_FEATURE_SSSE3) {
 		emu_ssse3(e, &r, &a, &s);
 		write = true;
@@ -1272,8 +1542,10 @@ static int emu_vector(struct emu *e)
 }
 
 /*
- * Classify a VEX encoded instruction. Only GFNI and AVX-VNNI, which are
- * the extensions -march=alderlake code uses beyond what Haswell has.
+ * Classify a VEX encoded instruction. GFNI, AVX-VNNI, VAES and VPCLMULQDQ
+ * are what -march=alderlake code uses beyond Haswell. VAES and VPCLMULQDQ
+ * are emulated with the legacy AES-NI and PCLMULQDQ instructions, so a CPU
+ * without those is left to deliver the #UD.
  */
 static bool classify_vex(struct emu *e, unsigned int pp, bool w)
 {
@@ -1289,6 +1561,12 @@ static bool classify_vex(struct emu *e, unsigned int pp, bool w)
 		d->feature = X86_FEATURE_GFNI;
 	else if (e->map == 0x3a && (e->op == 0xce || e->op == 0xcf) && w)
 		d->feature = X86_FEATURE_GFNI;
+	else if (e->map == 0x38 && e->op >= 0xdc && e->op <= 0xdf &&
+		 boot_cpu_has(X86_FEATURE_AES))
+		d->feature = X86_FEATURE_VAES;		/* WIG */
+	else if (e->map == 0x3a && e->op == 0x44 &&
+		 boot_cpu_has(X86_FEATURE_PCLMULQDQ))
+		d->feature = X86_FEATURE_VPCLMULQDQ;	/* WIG */
 	else
 		return false;
 	return true;
@@ -1329,9 +1607,14 @@ static bool emu_vex(struct emu *e)
 	else
 		ymm_read(e, e->rm, &s);
 
+	r = (union v256){ 0 };
 	if (e->desc.feature == X86_FEATURE_AVX_VNNI) {
 		ymm_read(e, e->reg, &r);
 		emu_vnni(e, &r, &a, &s);
+	} else if (e->desc.feature == X86_FEATURE_VAES) {
+		emu_vaes(e, &r, &a, &s);
+	} else if (e->desc.feature == X86_FEATURE_VPCLMULQDQ) {
+		emu_vpclmul(e, &r, &a, &s);
 	} else {
 		emu_gfni(e, &r, &a, &s);
 	}
@@ -1565,19 +1848,31 @@ static int __init sse_emu_init(void)
 		{ X86_FEATURE_MOVBE,	"movbe" },
 		{ X86_FEATURE_GFNI,	"gfni" },
 		{ X86_FEATURE_AVX_VNNI,	"avx_vnni" },
+		{ X86_FEATURE_SHA_NI,	"sha_ni" },
+		{ X86_FEATURE_ADX,	"adx" },
+		{ X86_FEATURE_VAES,	"vaes" },
+		{ X86_FEATURE_VPCLMULQDQ, "vpclmulqdq" },
 	};
-	char list[64] = "";
+	char list[96] = "";
 	unsigned int i;
 
 	if (!sse_emu_enabled)
 		return 0;
 
 	for (i = 0; i < ARRAY_SIZE(feats); i++) {
-		if (boot_cpu_has(feats[i].feature))
+		u16 feat = feats[i].feature;
+
+		if (boot_cpu_has(feat))
 			continue;
-		/* Only the VEX encoding exists, which needs AVX */
-		if (feats[i].feature == X86_FEATURE_AVX_VNNI &&
+		/* VEX encodings need AVX. VAES/VPCLMUL also need the legacy op. */
+		if ((feat == X86_FEATURE_AVX_VNNI || feat == X86_FEATURE_VAES ||
+		     feat == X86_FEATURE_VPCLMULQDQ) &&
 		    !boot_cpu_has(X86_FEATURE_AVX))
+			continue;
+		if (feat == X86_FEATURE_VAES && !boot_cpu_has(X86_FEATURE_AES))
+			continue;
+		if (feat == X86_FEATURE_VPCLMULQDQ &&
+		    !boot_cpu_has(X86_FEATURE_PCLMULQDQ))
 			continue;
 		strlcat(list, " ", sizeof(list));
 		strlcat(list, feats[i].name, sizeof(list));

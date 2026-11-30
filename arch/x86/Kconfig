@@ -1733,7 +1733,7 @@ config X86_UMIP
 	  results are dummy.
 
 config X86_SSE_EMULATION
-	bool "Emulate SSSE3, SSE4.1, SSE4.2, POPCNT, MOVBE, GFNI and AVX-VNNI for user space"
+	bool "Emulate SSSE3, SSE4, SHA-NI, ADX, VAES and related instructions for user space"
 	depends on X86_64
 	default y
 	help
@@ -1743,9 +1743,12 @@ config X86_SSE_EMULATION
 	  or AMD K8/K10. This allows running binaries built for a newer
 	  baseline, such as the x86_64 Android ABI, on such CPUs.
 
-	  GFNI and AVX-VNNI are emulated too, including their VEX encodings
-	  on CPUs with AVX. This allows running code built with e.g.
-	  -march=alderlake on Haswell and later CPUs lacking them.
+	  GFNI, AVX-VNNI, VAES and VPCLMULQDQ are emulated too, including
+	  their VEX encodings on CPUs with AVX. SHA-NI and ADX are emulated
+	  on any x86_64 CPU that lacks them. This allows running code built
+	  with e.g. -march=alderlake on Haswell and later CPUs lacking them.
+	  VAES uses the host AES-NI instructions and VPCLMULQDQ uses PCLMULQDQ,
+	  one 128-bit lane at a time.
 
 	  Other AVX and AVX-512 instructions are not emulated. Every emulated
 	  instruction costs a trap into the kernel, so code which uses these
